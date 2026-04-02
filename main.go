@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/huh/spinner"
 	"github.com/charmbracelet/lipgloss"
+	flag "github.com/spf13/pflag"
 )
 
 const helpText = "↑/↓: naviguer  |  /: filtrer  |  Entrée: valider  |  Ctrl+C: quitter"
@@ -18,15 +19,11 @@ const helpText = "↑/↓: naviguer  |  /: filtrer  |  Entrée: valider  |  Ctrl
 var helpStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#666666")).Italic(true)
 
 func main() {
-	// Check for updates asynchronously (non-blocking, silent on error)
 	checkForUpdateAsync()
 
-	containers, err := listContainers()
-	if err != nil || len(containers) == 0 {
-		log.Fatal("Aucun conteneur Docker actif: ", err)
-	}
+	autoMode := flag.BoolP("auto", "a", false, "Mode automatique: détecte le conteneur et importe sans confirmation")
+	flag.Parse()
 
-	// Step 0: Select source (S3 or local)
 	var source string
 	sourceForm := huh.NewForm(
 		huh.NewGroup(
@@ -57,18 +54,91 @@ func main() {
 		defer cleanup()
 	} else {
 		startDir := loadLastDir()
+		var err error
 		selectedFile, err = browseForFile(startDir)
 		if err != nil {
 			os.Exit(0)
 		}
 
-		// Save the directory of the selected file for next time
 		fileDir := filepath.Dir(selectedFile)
 		if err := saveLastDir(fileDir); err != nil {
 			log.Printf("Warning: could not save last directory: %v", err)
 		}
 	}
 
+	if *autoMode {
+		runAutoImport(selectedFile)
+		return
+	}
+
+	containers, err := listContainers()
+	if err != nil || len(containers) == 0 {
+		log.Fatal("Aucun conteneur Docker actif: ", err)
+	}
+
+	runInteractiveImport(containers, selectedFile)
+}
+
+func runAutoImport(selectedFile string) {
+	container, err := autoDetectContainerFromDir(".")
+	if err != nil {
+		log.Fatal("Erreur détection conteneur: ", err)
+	}
+	fmt.Printf("🐳 Conteneur: %s\n", container)
+
+	dbType := detectDBType(container)
+	if dbType == "" {
+		log.Fatal("Impossible de détecter le type de base de données")
+	}
+	fmt.Printf("🗄️  Type: %s\n", dbType)
+
+	envCreds := getCredentialsFromContainer(container, dbType)
+	if envCreds == nil {
+		log.Fatal("Impossible de détecter les credentials depuis le conteneur")
+	}
+
+	dbName := envCreds.DBName
+	dbUser := envCreds.DBUser
+	dbPassword := envCreds.DBPassword
+
+	savedConfig := loadContainerConfig(container)
+	if savedConfig != nil {
+		dbName = savedConfig.DBName
+		dbUser = savedConfig.DBUser
+		dbPassword = savedConfig.DBPassword
+	}
+
+	fmt.Printf("📦 Base: %s | Utilisateur: %s\n", dbName, dbUser)
+
+	var lastErr error
+	err = spinner.New().
+		Title("Import en cours...").
+		Action(func() {
+			lastErr = doImport(selectedFile, container, dbType, dbName, dbUser, dbPassword, true)
+		}).
+		Run()
+
+	if err != nil || lastErr != nil {
+		if lastErr != nil {
+			log.Fatal("Échec de l'import: ", lastErr)
+		} else {
+			log.Fatal("Échec de l'import: ", err)
+		}
+	}
+
+	containerCfg := &ContainerConfig{
+		DBName:     dbName,
+		DBUser:     dbUser,
+		DBPassword: dbPassword,
+	}
+	if err := saveContainerConfig(container, containerCfg); err != nil {
+		log.Printf("Warning: could not save container config: %v", err)
+	}
+
+	fmt.Println("✅ Import terminé!")
+}
+
+func runInteractiveImport(containers []ContainerInfo, selectedFile string) {
 	var (
 		selectedContainer string
 		dbType            string
@@ -78,13 +148,10 @@ func main() {
 		shouldEmptyDB     = true
 	)
 
-	// Step 1: Select container
 	composeOption := huh.NewOption("🚀 Lancer docker-compose up -d (dossier courant)", "__compose_up__")
 
-	// Loop until user selects a container (not the compose option or continues after compose)
 	for {
 		containerOptions := containerToOptions(containers)
-		// Add option to launch docker-compose up -d at the TOP of the list
 		containerOptions = append([]huh.Option[string]{composeOption}, containerOptions...)
 
 		form := huh.NewForm(
@@ -102,7 +169,6 @@ func main() {
 			os.Exit(0)
 		}
 
-		// Handle docker-compose up -d selection
 		if selectedContainer == "__compose_up__" {
 			fmt.Println("🚀 Lancement de docker-compose up -d...")
 			cmd := exec.Command("docker-compose", "up", "-d")
@@ -115,7 +181,7 @@ func main() {
 			fmt.Println("✅ Conteneurs démarrés !")
 			fmt.Println()
 
-			// Relister les conteneurs et revenir à la sélection
+			var err error
 			containers, err = listContainers()
 			if err != nil {
 				log.Fatal("Erreur lors du listage des conteneurs: ", err)
@@ -125,15 +191,12 @@ func main() {
 				fmt.Println("⚠️ Aucun conteneur trouvé après le démarrage.")
 			}
 
-			// Continue the loop to show the container list again
 			continue
 		}
 
-		// User selected a container, exit the loop
 		break
 	}
 
-	// Step 2: Auto-detect or select DB type
 	dbType = detectDBType(selectedContainer)
 	if dbType == "" {
 		selectForm := huh.NewForm(
@@ -152,7 +215,6 @@ func main() {
 		}
 	}
 
-	// Set default user and password placeholder based on DB type
 	passwordPlaceholder := "password"
 	defaultUserPlaceholder := "root"
 	if dbType == "pgsql" {
@@ -160,27 +222,22 @@ func main() {
 		passwordPlaceholder = "app"
 	}
 
-	// Load credentials from multiple sources (priority: saved > env vars > defaults)
 	savedConfig := loadContainerConfig(selectedContainer)
 	envCreds := getCredentialsFromContainer(selectedContainer, dbType)
 
 	if savedConfig != nil {
-		// Use saved config as primary source
 		dbName = savedConfig.DBName
 		dbUser = savedConfig.DBUser
 		dbPassword = savedConfig.DBPassword
 	} else if envCreds != nil {
-		// Fallback to environment variables from container
 		dbName = envCreds.DBName
 		dbUser = envCreds.DBUser
 		dbPassword = envCreds.DBPassword
 	}
 
-	// Store saved values for later restoration if user leaves fields empty
 	savedDbUser := dbUser
 	savedDbPassword := dbPassword
 
-	// Display info about parsed variables from Docker container
 	if envCreds != nil {
 		fmt.Println("\nℹ️  Variables d'environnement du conteneur:")
 		if envCreds.DBName != "" {
@@ -198,7 +255,6 @@ func main() {
 		fmt.Println()
 	}
 
-	// Step 3: Configuration
 	restForm := huh.NewForm(
 		huh.NewGroup(
 			huh.NewInput().
@@ -223,8 +279,6 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Apply saved values or defaults if fields are left empty
-	// If user didn't type anything (empty), restore saved value or use default
 	if dbUser == "" {
 		if savedDbUser != "" {
 			dbUser = savedDbUser
@@ -240,8 +294,7 @@ func main() {
 		}
 	}
 
-	// Step 4: Ask if should empty database before import
-	shouldEmptyDB = true // Default to yes
+	shouldEmptyDB = true
 	emptyForm := huh.NewForm(
 		huh.NewGroup(
 			huh.NewSelect[bool]().
@@ -259,101 +312,14 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Import with retry mechanism
 	importSuccess := false
 	var lastErr error
 
 	for !importSuccess {
-		importFn := func() error {
-			baseName := filepath.Base(selectedFile)
-			dest := fmt.Sprintf("%s:/tmp/%s", selectedContainer, baseName)
-			if err := runWithError("docker", "cp", selectedFile, dest); err != nil {
-				return err
-			}
-
-			remoteFile := "/tmp/" + baseName
-
-			if strings.HasSuffix(remoteFile, ".gz") {
-				if err := runWithError("docker", "exec", selectedContainer,
-					"gunzip", "-f", remoteFile,
-				); err != nil {
-					return err
-				}
-				remoteFile = strings.TrimSuffix(remoteFile, ".gz")
-			}
-
-			// Empty database if requested
-			if shouldEmptyDB {
-				fmt.Printf("🗑️  Vidage de la base '%s'...\n", dbName)
-				switch dbType {
-				case "pgsql":
-					// Drop database using dropdb command (doesn't run in transaction)
-					dropCmd := []string{"docker", "exec"}
-					if dbPassword != "" {
-						dropCmd = append(dropCmd, "-e", fmt.Sprintf("PGPASSWORD=%s", dbPassword))
-					}
-					dropCmd = append(dropCmd, selectedContainer, "dropdb", "--if-exists", "-U", dbUser, dbName)
-					if err := runWithError(dropCmd[0], dropCmd[1:]...); err != nil {
-						return err
-					}
-
-					// Create database using createdb command
-					createCmd := []string{"docker", "exec"}
-					if dbPassword != "" {
-						createCmd = append(createCmd, "-e", fmt.Sprintf("PGPASSWORD=%s", dbPassword))
-					}
-					createCmd = append(createCmd, selectedContainer, "createdb", "-U", dbUser, dbName)
-					if err := runWithError(createCmd[0], createCmd[1:]...); err != nil {
-						return err
-					}
-				case "mysql":
-					dropCmd := fmt.Sprintf("mysql -u %s", dbUser)
-					if dbPassword != "" {
-						dropCmd += fmt.Sprintf(" -p%s", dbPassword)
-					}
-					// Drop and recreate database
-					dropCmd += fmt.Sprintf(" -e \"DROP DATABASE IF EXISTS %s; CREATE DATABASE %s;\"", dbName, dbName)
-					if err := runWithError("docker", "exec", selectedContainer, "sh", "-c", dropCmd); err != nil {
-						return err
-					}
-				}
-			}
-
-			switch dbType {
-			case "pgsql":
-				pgCmd := []string{"docker", "exec"}
-				if dbPassword != "" {
-					pgCmd = append(pgCmd, "-e", fmt.Sprintf("PGPASSWORD=%s", dbPassword))
-				}
-				pgCmd = append(pgCmd, selectedContainer, "psql", "-U", dbUser, "-d", dbName, "-f", remoteFile)
-				if err := runWithError(pgCmd[0], pgCmd[1:]...); err != nil {
-					return err
-				}
-			case "mysql":
-				mysqlCmd := fmt.Sprintf("mysql -u %s", dbUser)
-				if dbPassword != "" {
-					mysqlCmd += fmt.Sprintf(" -p%s", dbPassword)
-				}
-				mysqlCmd += fmt.Sprintf(" %s < %s", dbName, remoteFile)
-				if err := runWithError(
-					"docker", "exec", selectedContainer,
-					"sh", "-c", mysqlCmd,
-				); err != nil {
-					return err
-				}
-			}
-
-			if err := runWithError("docker", "exec", selectedContainer, "rm", "-f", remoteFile); err != nil {
-				return err
-			}
-
-			return nil
-		}
-
-		err = spinner.New().
+		err := spinner.New().
 			Title("Import en cours...").
 			Action(func() {
-				lastErr = importFn()
+				lastErr = doImport(selectedFile, selectedContainer, dbType, dbName, dbUser, dbPassword, shouldEmptyDB)
 			}).
 			Run()
 
@@ -367,7 +333,6 @@ func main() {
 
 			fmt.Printf("\n❌ Échec de l'import: %s\n\n", errorMsg)
 
-			// Ask user what to do
 			var action string
 			retryForm := huh.NewForm(
 				huh.NewGroup(
@@ -390,9 +355,8 @@ func main() {
 				os.Exit(1)
 			}
 
-			// User wants to retry - show credential form again
-			savedDbUser := dbUser
-			savedDbPassword := dbPassword
+			savedDbUser = dbUser
+			savedDbPassword = dbPassword
 
 			retryCredsForm := huh.NewForm(
 				huh.NewGroup(
@@ -415,7 +379,6 @@ func main() {
 				os.Exit(0)
 			}
 
-			// Apply saved values if fields are left empty
 			if dbUser == "" {
 				dbUser = savedDbUser
 			}
@@ -427,7 +390,6 @@ func main() {
 		}
 	}
 
-	// Save container config for next time
 	containerCfg := &ContainerConfig{
 		DBName:     dbName,
 		DBUser:     dbUser,
@@ -438,6 +400,84 @@ func main() {
 	}
 
 	fmt.Println("✅ Import terminé!")
+}
+
+func doImport(selectedFile, selectedContainer, dbType, dbName, dbUser, dbPassword string, shouldEmptyDB bool) error {
+	baseName := filepath.Base(selectedFile)
+	dest := fmt.Sprintf("%s:/tmp/%s", selectedContainer, baseName)
+	if err := runWithError("docker", "cp", selectedFile, dest); err != nil {
+		return err
+	}
+
+	remoteFile := "/tmp/" + baseName
+
+	if strings.HasSuffix(remoteFile, ".gz") {
+		if err := runWithError("docker", "exec", selectedContainer,
+			"gunzip", "-f", remoteFile,
+		); err != nil {
+			return err
+		}
+		remoteFile = strings.TrimSuffix(remoteFile, ".gz")
+	}
+
+	if shouldEmptyDB {
+		fmt.Printf("🗑️  Vidage de la base '%s'...\n", dbName)
+		switch dbType {
+		case "pgsql":
+			dropCmd := []string{"docker", "exec"}
+			if dbPassword != "" {
+				dropCmd = append(dropCmd, "-e", fmt.Sprintf("PGPASSWORD=%s", dbPassword))
+			}
+			dropCmd = append(dropCmd, selectedContainer, "dropdb", "--if-exists", "-U", dbUser, dbName)
+			if err := runWithError(dropCmd[0], dropCmd[1:]...); err != nil {
+				return err
+			}
+
+			createCmd := []string{"docker", "exec"}
+			if dbPassword != "" {
+				createCmd = append(createCmd, "-e", fmt.Sprintf("PGPASSWORD=%s", dbPassword))
+			}
+			createCmd = append(createCmd, selectedContainer, "createdb", "-U", dbUser, dbName)
+			if err := runWithError(createCmd[0], createCmd[1:]...); err != nil {
+				return err
+			}
+		case "mysql":
+			dropCmd := fmt.Sprintf("mysql -u %s", dbUser)
+			if dbPassword != "" {
+				dropCmd += fmt.Sprintf(" -p%s", dbPassword)
+			}
+			dropCmd += fmt.Sprintf(" -e \"DROP DATABASE IF EXISTS %s; CREATE DATABASE %s;\"", dbName, dbName)
+			if err := runWithError("docker", "exec", selectedContainer, "sh", "-c", dropCmd); err != nil {
+				return err
+			}
+		}
+	}
+
+	switch dbType {
+	case "pgsql":
+		pgCmd := []string{"docker", "exec"}
+		if dbPassword != "" {
+			pgCmd = append(pgCmd, "-e", fmt.Sprintf("PGPASSWORD=%s", dbPassword))
+		}
+		pgCmd = append(pgCmd, selectedContainer, "psql", "-U", dbUser, "-d", dbName, "-f", remoteFile)
+		if err := runWithError(pgCmd[0], pgCmd[1:]...); err != nil {
+			return err
+		}
+	case "mysql":
+		mysqlCmd := fmt.Sprintf("mysql -u %s", dbUser)
+		if dbPassword != "" {
+			mysqlCmd += fmt.Sprintf(" -p%s", dbPassword)
+		}
+		mysqlCmd += fmt.Sprintf(" %s < %s", dbName, remoteFile)
+		if err := runWithError(
+			"docker", "exec", selectedContainer,
+			"sh", "-c", mysqlCmd,
+		); err != nil {
+			return err
+		}
+	}
+
+	return runWithError("docker", "exec", selectedContainer, "rm", "-f", remoteFile)
 }
 
 func toOptions(items []string) []huh.Option[string] {
@@ -478,13 +518,11 @@ func browseForFile(startDir string) (string, error) {
 
 		var options []huh.Option[string]
 
-		// Option to go up
 		parentDir := filepath.Dir(currentDir)
 		if parentDir != currentDir {
 			options = append(options, huh.NewOption("📁 .. (dossier parent)", "__parent__"))
 		}
 
-		// Directories
 		for _, e := range entries {
 			if e.IsDir() {
 				name := e.Name()
@@ -494,7 +532,6 @@ func browseForFile(startDir string) (string, error) {
 			}
 		}
 
-		// SQL files - sorted by modification time
 		validExts := []string{".sql", ".sql.gz", ".dump"}
 		type fileInfo struct {
 			name    string
@@ -520,7 +557,6 @@ func browseForFile(startDir string) (string, error) {
 			}
 		}
 
-		// Sort by modification time (most recent first)
 		for i := 0; i < len(files)-1; i++ {
 			for j := i + 1; j < len(files); j++ {
 				if files[i].modTime < files[j].modTime {
