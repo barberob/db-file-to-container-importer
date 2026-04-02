@@ -13,6 +13,7 @@ CLI interactive pour importer des fichiers SQL dans des conteneurs Docker.
 - 🐳 **Détection automatique** : Détecte les conteneurs de bases de données (MySQL, PostgreSQL, MongoDB, Redis, etc.)
 - 🗄️ **Multi-SGBD** : Supporte PostgreSQL et MySQL
 - ⚡ **Auto-configuration** : Détecte le type de base depuis l'image Docker
+- 🚀 **Mode automatique** (`-a`/`--auto`) : Détecte le conteneur depuis docker-compose et importe sans confirmation
 - 🧹 **Vidage optionnel** : Possibilité de vider la base avant import
 - 💾 **Mémoire** : Se souvient du dernier dossier utilisé et des connexions par conteneur
 - 📅 **Tri automatique** : Fichiers triés par date (plus récents en premier)
@@ -31,16 +32,16 @@ Téléchargez la dernière version pour votre architecture depuis la [page des r
 ```bash
 # Linux (AMD64)
 cd /tmp
-curl -LO https://github.com/barberob/db-file-to-container-importer/releases/latest/download/dbimport_0.1.0_linux_amd64.tar.gz
-tar -xzf dbimport_0.1.0_linux_amd64.tar.gz
+curl -LO https://github.com/barberob/db-file-to-container-importer/releases/latest/download/dbimport_2.4.0_linux_amd64.tar.gz
+tar -xzf dbimport_2.4.0_linux_amd64.tar.gz
 sudo mv dbimport /usr/local/bin/
 ```
 
 ```bash
 # Linux (ARM64)
 cd /tmp
-curl -LO https://github.com/barberob/db-file-to-container-importer/releases/latest/download/dbimport_0.1.0_linux_arm64.tar.gz
-tar -xzf dbimport_0.1.0_linux_arm64.tar.gz
+curl -LO https://github.com/barberob/db-file-to-container-importer/releases/latest/download/dbimport_2.4.0_linux_arm64.tar.gz
+tar -xzf dbimport_2.4.0_linux_arm64.tar.gz
 sudo mv dbimport /usr/local/bin/
 ```
 
@@ -65,11 +66,27 @@ sudo cp dbimport /usr/local/bin/
 
 ## Utilisation
 
+### Mode interactif (par défaut)
+
 ```bash
 dbimport
 ```
 
-### Flow interactif
+### Mode automatique
+
+```bash
+dbimport --auto
+# ou
+dbimport -a
+```
+
+Le mode automatique:
+1. **Source** : Choisissez entre fichier local ou bucket S3
+2. **Sélection du fichier** : Naviguez pour choisir un fichier SQL
+3. **Détection automatique** : Détecte le conteneur DB depuis le docker-compose du dossier courant
+4. **Import direct** : Utilise les credentials détectés depuis les variables d'environnement du conteneur
+
+### Flow interactif (mode par défaut)
 
 1. **Source** : Choisissez entre fichier local ou bucket S3
 2. **Sélection du fichier** : Naviguez pour choisir un fichier SQL (local ou S3)
@@ -97,9 +114,11 @@ dbimport
 dbimport/
 ├── main.go       # Logique principale et interface
 ├── docker.go     # Fonctions Docker (liste, détection)
+├── compose.go    # Détection automatique depuis docker-compose
 ├── config.go     # Gestion de la configuration
 ├── files.go      # Fonctions utilitaires fichiers
 ├── s3.go         # Support S3 (téléchargement, navigation)
+├── version.go    # Vérification automatique des mises à jour
 ├── go.mod        # Dépendances Go
 ├── go.sum        # Checksums
 └── README.md     # Documentation
