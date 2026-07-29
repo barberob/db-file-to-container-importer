@@ -148,7 +148,7 @@ func runInteractiveImport(containers []ContainerInfo, selectedFile string) {
 		shouldEmptyDB     = true
 	)
 
-	composeOption := huh.NewOption("🚀 Lancer docker-compose up -d (dossier courant)", "__compose_up__")
+	composeOption := huh.NewOption("🚀 Lancer docker compose up -d (dossier courant)", "__compose_up__")
 
 	for {
 		containerOptions := containerToOptions(containers)
@@ -170,12 +170,12 @@ func runInteractiveImport(containers []ContainerInfo, selectedFile string) {
 		}
 
 		if selectedContainer == "__compose_up__" {
-			fmt.Println("🚀 Lancement de docker-compose up -d...")
-			cmd := exec.Command("docker-compose", "up", "-d")
+			fmt.Println("🚀 Lancement de docker compose up -d...")
+			cmd := exec.Command("docker", "compose", "up", "-d")
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 			if err := cmd.Run(); err != nil {
-				fmt.Printf("\n❌ Erreur lors du lancement de docker-compose: %v\n", err)
+				fmt.Printf("\n❌ Erreur lors du lancement de docker compose: %v\n", err)
 				os.Exit(1)
 			}
 			fmt.Println("✅ Conteneurs démarrés !")

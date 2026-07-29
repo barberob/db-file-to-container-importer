@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-func findComposeFile(dir string) string {
+func findComposeDir(dir string) string {
 	candidates := []string{
 		"docker-compose.yml",
 		"docker-compose.yaml",
@@ -18,24 +18,31 @@ func findComposeFile(dir string) string {
 	for _, c := range candidates {
 		path := filepath.Join(dir, c)
 		if _, err := os.Stat(path); err == nil {
-			return path
+			return dir
 		}
 	}
 	return ""
 }
 
-func startComposeAndWait(composeFile string) error {
-	fmt.Println("🚀 Démarrage des conteneurs docker-compose...")
-	cmd := exec.Command("docker", "compose", "-f", composeFile, "up", "-d")
-	cmd.Dir = filepath.Dir(composeFile)
+// composeCmd runs "docker compose" in projectDir without -f, so Compose
+// auto-loads compose.yaml + compose.override.yaml (passing -f alone would
+// ignore the override and recreate containers).
+func composeCmd(projectDir string, args ...string) *exec.Cmd {
+	cmd := exec.Command("docker", append([]string{"compose"}, args...)...)
+	cmd.Dir = projectDir
+	return cmd
+}
+
+func startComposeAndWait(projectDir string) error {
+	fmt.Println("🚀 Démarrage des conteneurs docker compose...")
+	cmd := composeCmd(projectDir, "up", "-d")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
 }
 
-func findDBServiceFromCompose(composeFile string) (string, error) {
-	cmd := exec.Command("docker", "compose", "-f", composeFile, "config", "--services")
-	cmd.Dir = filepath.Dir(composeFile)
+func findDBServiceFromCompose(projectDir string) (string, error) {
+	cmd := composeCmd(projectDir, "config", "--services")
 	output, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -48,8 +55,7 @@ func findDBServiceFromCompose(composeFile string) (string, error) {
 			continue
 		}
 
-		imageCmd := exec.Command("docker", "compose", "-f", composeFile, "config")
-		imageCmd.Dir = filepath.Dir(composeFile)
+		imageCmd := composeCmd(projectDir, "config")
 		imageOutput, err := imageCmd.Output()
 		if err != nil {
 			continue
@@ -66,12 +72,11 @@ func findDBServiceFromCompose(composeFile string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("aucun service de base de données trouvé dans docker-compose")
+	return "", fmt.Errorf("aucun service de base de données trouvé dans docker compose")
 }
 
-func findContainerForService(composeFile, serviceName string) (string, error) {
-	cmd := exec.Command("docker", "compose", "-f", composeFile, "ps", "-q", serviceName)
-	cmd.Dir = filepath.Dir(composeFile)
+func findContainerForService(projectDir, serviceName string) (string, error) {
+	cmd := composeCmd(projectDir, "ps", "-q", serviceName)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -93,21 +98,21 @@ func findContainerForService(composeFile, serviceName string) (string, error) {
 }
 
 func autoDetectContainerFromDir(dir string) (string, error) {
-	composeFile := findComposeFile(dir)
-	if composeFile == "" {
+	projectDir := findComposeDir(dir)
+	if projectDir == "" {
 		return findSingleDBContainer()
 	}
 
-	if err := startComposeAndWait(composeFile); err != nil {
+	if err := startComposeAndWait(projectDir); err != nil {
 		return "", fmt.Errorf("erreur docker compose up: %v", err)
 	}
 
-	dbService, err := findDBServiceFromCompose(composeFile)
+	dbService, err := findDBServiceFromCompose(projectDir)
 	if err != nil {
 		return findSingleDBContainer()
 	}
 
-	container, err := findContainerForService(composeFile, dbService)
+	container, err := findContainerForService(projectDir, dbService)
 	if err != nil {
 		return findSingleDBContainer()
 	}
